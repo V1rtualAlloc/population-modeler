@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>G25 Modeler (Centroid Target + M Fixed + 1 Rotating)</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #333; }
+        label { font-weight: bold; display: block; margin-top: 1rem; }
+        textarea { width: 100%; height: 80px; margin-top: 0.5rem; font-family: monospace; white-space: pre; }
+        #candidates, #target { height: 120px; }
+        button { margin-top: 1rem; padding: 0.75rem 1.5rem; background: #0366d6; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 1rem; }
+        button:hover { background: #0056b3; }
+        table { width: 100%; border-collapse: collapse; margin-top: 2rem; font-size: 0.9rem; }
+        th, td { border: 1px solid #ddd; padding: 0.5rem; text-align: left; }
+        th { background: #f6f8fa; }
+        .alert { background: #e1f5fe; padding: 0.75rem; border-left: 4px solid #0288d1; margin-top: 1rem; display: none; }
+    </style>
+</head>
+<body>
+
+    <h2>G25 Population Modeler</h2>
+    
+    <label for="target">Target Population (Paste 1 or multiple lines):</label>
+    <textarea id="target" placeholder="Indiv_1,0.12,0.13,...&#10;Indiv_2,0.11,0.14,..."></textarea>
+    
+    <label for="fixed">Fixed Sources (Always included in every model):</label>
+    <textarea id="fixed" placeholder="Fixed_A,0.10,0.12,..."></textarea>
+
+    <label for="candidates">Rotating Candidates (Tested one by one alongside Fixed):</label>
+    <textarea id="candidates" placeholder="Candidate_X,0.11,0.14,..."></textarea>
+    
+    <button onclick="runModel()">Calculate Models</button>
+    
+    <div id="target-info" class="alert"></div>
+
+    <table id="results" style="display: none;">
+        <thead>
+            <tr>
+                <th>Rank</th>
+                <th>Distance</th>
+                <th>Candidate Added</th>
+                <th>Full Ancestry Breakdown</th>
+            </tr>
+        </thead>
+        <tbody id="results-body"></tbody>
+    </table>
+
+    <script>
+        function parseG25(text) {
+            return text.trim().split('\n').map(line => {
+                let parts = line.split(',');
+                return { name: parts[0], coords: parts.slice(1).map(Number) };
+            }).filter(x => x.coords.length === 25 && !x.coords.some(isNaN));
+        }
+
+        // Calculates the average 25D vector (centroid) for an array of samples
+        function getCentroid(samples) {
+            if (samples.length === 1) return samples[0];
+            
+            let centroidCoords = new Array(25).fill(0);
+            for (let sample of samples) {
+                for (let d = 0; d < 25; d++) {
+                    centroidCoords[d] += sample.coords[d];
+                }
+            }
+            for (let d = 0; d < 25; d++) {
+                centroidCoords[d] /= samples.length;
+            }
+            
+            return { 
+                name: `Average_of_${samples.length}_Samples`, 
+                coords: centroidCoords 
+            };
+        }
+
+        function calculateAdmixture(target, sources) {
+            const n = sources.length;
+            let weights = new Array(n).fill(1 / n);
+            const iterations = 5000;
+            const learningRate = 0.05;
+
+            for (let iter = 0; iter < iterations; iter++) {
+                let pred = new Array(25).fill(0);
+                for (let i = 0; i < n; i++) {
+                    for (let d = 0; d < 25; d++) pred[d] += weights[i] * sources[i].coords[d];
+                }
+
+                let error = new Array(25);
+                for (let d = 0; d < 25; d++) error[d] = target.coords[d] - pred[d];
+
+                let newWeights = new Array(n);
+                for (let i = 0; i < n; i++) {
+                    let gradient = 0;
+                    for (let d = 0; d < 25; d++) gradient += error[d] * sources[i].coords[d];
+                    newWeights[i] = weights[i] + learningRate * gradient;
+                }
+
+                for (let i = 0; i < n; i++) if (newWeights[i] < 0) newWeights[i] = 0;
+                
+                let sum = newWeights.reduce((a, b) => a + b, 0);
+                if (sum === 0) newWeights.fill(1 / n);
+                else for (let i = 0; i < n; i++) newWeights[i] /= sum;
+                weights = newWeights;
+            }
+
+            let finalPred = new Array(25).fill(0);
+            for (let i = 0; i < n; i++) {
+                for (let d = 0; d < 25; d++) finalPred[d] += weights[i] * sources[i].coords[d];
+            }
+            let distSum = 0;
+            for (let d = 0; d < 25; d++) distSum += Math.pow(target.coords[d] - finalPred[d], 2);
+            
+            return { distance: Math.sqrt(distSum), weights: weights };
+        }
+
+        function runModel() {
+            const targetSamples = parseG25(document.getElementById('target').value);
+            const fixedSources = parseG25(document.getElementById('fixed').value);
+            const candidates = parseG25(document.getElementById('candidates').value);
+
+            if (targetSamples.length === 0 || fixedSources.length === 0 || candidates.length === 0) {
+                alert("Please ensure valid G25 coordinates in all fields.");
+                return;
+            }
+
+            // Calculate target centroid
+            const target = getCentroid(targetSamples);
+            
+            // Display target info
+            const infoDiv = document.getElementById('target-info');
+            infoDiv.style.display = 'block';
+            infoDiv.innerHTML = `<strong>Using Target:</strong> ${target.name} <br> <em>Note: If multiple lines were provided, the math is running against their calculated centroid.</em>`;
+
+            let allResults = [];
+
+            for (let cand of candidates) {
+                let currentSources = [...fixedSources, cand];
+                let result = calculateAdmixture(target, currentSources);
+                
+                let breakdown = currentSources.map((s, i) => {
+                    return `<b>${s.name}</b>: ${(result.weights[i] * 100).toFixed(2)}%`;
+                }).join(' | ');
+
+                allResults.push({ candName: cand.name, dist: result.distance, breakdown: breakdown });
+            }
+
+            allResults.sort((a, b) => a.dist - b.dist);
+
+            document.getElementById('results').style.display = 'table';
+            const tbody = document.getElementById('results-body');
+            tbody.innerHTML = allResults.map((r, i) => `
+                <tr>
+                    <td>${i + 1}</td>
+                    <td><strong>${r.dist.toFixed(5)}</strong></td>
+                    <td>${r.candName}</td>
+                    <td>${r.breakdown}</td>
+                </tr>
+            `).join('');
+        }
+    </script>
+</body>
+</html>
